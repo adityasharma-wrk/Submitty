@@ -1165,26 +1165,7 @@ class SubmissionController extends AbstractController {
         else {
             $this->core->getQueries()->insertVersionDetails($gradeable->getId(), $user_id, null, $new_version, $current_time);
         }
-        $generate_images_data = [
-            "job" => "GeneratePdfImages",
-            "pdf_file_path" => FileUtils::joinPaths($version_path, $uploaded_file_base_name),
-            "redactions" => array_map(
-                function (Redaction $redaction) {
-                    return [
-                        'page_number' => $redaction->getPageNumber(),
-                        'coordinates' => [$redaction->getX1(), $redaction->getY1(), $redaction->getX2(), $redaction->getY2()],
-                    ];
-                },
-                $gradeable->getRedactions()
-            ),
-            "output_dir" => str_replace("submissions", "submissions_processed", $version_path),
-        ];
-
-        $daemon_job_queue_path = FileUtils::joinPaths($this->core->getConfig()->getSubmittyPath(), "daemon_job_queue");
-        $generate_images_job  = FileUtils::joinPaths($daemon_job_queue_path, "generate_images_" . $who_id . "_" . $new_version . ".json");
-
-        //add new job to queue
-        if (!file_put_contents($generate_images_job, json_encode($generate_images_data, JSON_PRETTY_PRINT))) {
+        if (!$this->enqueueGeneratePdfImages($gradeable, $who_id, $new_version, FileUtils::joinPaths($version_path, $uploaded_file_base_name))) {
             $this->core->getOutput()->renderJsonFail("Failed to write GeneratePdfImages job");
             flock($lock_fp, LOCK_UN);
             fclose($lock_fp);
@@ -2170,6 +2151,13 @@ class SubmissionController extends AbstractController {
             }
         }
 
+        if ($gradeable->isBulkUpload()) {
+            $bulk_pdf_path = $this->findBulkUploadPdfPath($version_path, $part_path);
+            if ($bulk_pdf_path !== null && !$this->enqueueGeneratePdfImages($gradeable, $who_id, $new_version, $bulk_pdf_path)) {
+                return $this->uploadResult("Failed to write GeneratePdfImages job", false);
+            }
+        }
+
 
         $queue_file_helper = [$this->core->getConfig()->getTerm(), $this->core->getConfig()->getCourse(),
             $gradeable->getId(), $who_id, $new_version];
@@ -2313,6 +2301,66 @@ class SubmissionController extends AbstractController {
         }
 
         return $this->uploadResult($message);
+    }
+
+    /**
+     * Finds upload.pdf in a submission version directory or its part subdirectories.
+     *
+     * @param array<int, string> $part_path
+     */
+    private function findBulkUploadPdfPath(string $version_path, array $part_path): ?string {
+        $root_pdf = FileUtils::joinPaths($version_path, 'upload.pdf');
+        if (is_file($root_pdf)) {
+            return $root_pdf;
+        }
+        foreach ($part_path as $path) {
+            $candidate = FileUtils::joinPaths($path, 'upload.pdf');
+            if (is_file($candidate)) {
+                return $candidate;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Enqueues a GeneratePdfImages daemon job for a bulk-upload PDF submission.
+     */
+    private function enqueueGeneratePdfImages(Gradeable $gradeable, string $who_id, int $version, string $pdf_file_path): bool {
+        $generate_images_data = [
+            "job" => "GeneratePdfImages",
+            "pdf_file_path" => $pdf_file_path,
+            "redactions" => array_map(
+                function (Redaction $redaction) {
+                    return [
+                        'page_number' => $redaction->getPageNumber(),
+                        'coordinates' => [$redaction->getX1(), $redaction->getY1(), $redaction->getX2(), $redaction->getY2()],
+                    ];
+                },
+                $gradeable->getRedactions()
+            ),
+            "output_dir" => FileUtils::joinPaths(
+                $this->core->getConfig()->getCoursePath(),
+                "submissions_processed",
+                $gradeable->getId(),
+                $who_id,
+                (string) $version
+            ),
+        ];
+
+        $daemon_job_queue_path = FileUtils::joinPaths($this->core->getConfig()->getSubmittyPath(), "daemon_job_queue");
+        $generate_images_job = FileUtils::joinPaths(
+            $daemon_job_queue_path,
+            implode("__", [
+                "generate_images",
+                $this->core->getConfig()->getTerm(),
+                $this->core->getConfig()->getCourse(),
+                $gradeable->getId(),
+                $who_id,
+                $version,
+            ]) . ".json"
+        );
+
+        return @file_put_contents($generate_images_job, json_encode($generate_images_data, JSON_PRETTY_PRINT), LOCK_EX) !== false;
     }
 
     private function uploadResult($message, $success = true) {

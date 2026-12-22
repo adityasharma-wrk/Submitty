@@ -18,6 +18,7 @@ use app\models\gradeable\AutoGradedVersion;
 use app\models\gradeable\AutogradingConfig;
 use app\models\gradeable\Gradeable;
 use app\models\gradeable\GradedGradeable;
+use app\models\gradeable\Redaction;
 use app\models\gradeable\Submitter;
 use app\models\gradeable\TaGradedGradeable;
 use tests\BaseUnitTest;
@@ -68,6 +69,7 @@ class SubmissionControllerTester extends BaseUnitTest {
         $this->assertTrue(FileUtils::createDir(FileUtils::joinPaths($this->config['course_path'], "submissions")));
         $this->assertTrue(FileUtils::createDir(FileUtils::joinPaths($this->config['tmp_path'], "to_be_graded_queue")));
         $this->assertTrue(FileUtils::createDir(FileUtils::joinPaths($this->config['tmp_path'], "in_progress_grading")));
+        $this->assertTrue(FileUtils::createDir(FileUtils::joinPaths($this->config['tmp_path'], "daemon_job_queue")));
 
         $this->core = new Core();
         $this->core->setOutput(new NullOutput($this->core));
@@ -144,7 +146,7 @@ class SubmissionControllerTester extends BaseUnitTest {
      * @param double $max_size
      * @return \PHPUnit\Framework\MockObject\MockObject
      */
-    private function createMockGradeable($num_parts = 1, $max_size = 1000000., $has_autograding_config = true, $student_view = true, bool $has_unseen_gradeable_notification = false) {
+    private function createMockGradeable($num_parts = 1, $max_size = 1000000., $has_autograding_config = true, $student_view = true, bool $has_unseen_gradeable_notification = false, bool $student_view_after_grades = false) {
         $submission_open_date = new \DateTime("now", $this->core->getConfig()->getTimezone());
         if ($student_view) {
             $submission_open_date->sub(new \DateInterval('PT1H'));
@@ -171,7 +173,7 @@ class SubmissionControllerTester extends BaseUnitTest {
             'team_size_max' => 1,
             'ta_grading' => true,
             'student_view' => $student_view,
-            'student_view_after_grades' => false,
+            'student_view_after_grades' => $student_view_after_grades,
             'student_download' => true,
             'student_submit' => true,
             'has_due_date' => true,
@@ -1877,5 +1879,132 @@ class SubmissionControllerTester extends BaseUnitTest {
         $json = $controller->checkRefresh('test', 1)->json;
 
         $this->assertTrue($json['data']);
+    }
+
+    /**
+     * Merging an additional file into a bulk-upload submission that already has upload.pdf
+     * should enqueue a GeneratePdfImages daemon job for the new version.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testBulkUploadMergeWithAdditionalFileEnqueuesGeneratePdfImages(): void {
+        $this->getFunctionMock('app\controllers\student', 'is_uploaded_file')
+            ->expects($this->any())
+            ->willReturn(true);
+
+        $gradeable = $this->createMockGradeable(student_view: true, student_view_after_grades: true);
+        $gradeable->setRedactions([new Redaction($this->core, 1, 0.1, 0.2, 0.3, 0.4)]);
+
+        $database_queries = $this->createMock(DatabaseQueries::class);
+        $database_queries->method('getGradeableConfig')->with('test')->willReturn($gradeable);
+        $database_queries->method('getGradedGradeable')->willReturn($this->createMockGradedGradeable($gradeable, 1));
+        $this->core->setQueries($database_queries);
+
+        $v1_dir = FileUtils::joinPaths($this->config['course_path'], 'submissions', 'test', 'testUser', '1');
+        FileUtils::createDir($v1_dir, true);
+        file_put_contents(FileUtils::joinPaths($v1_dir, 'upload.pdf'), '%PDF-1.4 dummy');
+
+        $this->addUploadFile('accommodations.txt', 'typed answers');
+
+        $controller = new SubmissionController($this->core);
+        $return = $controller->ajaxUploadSubmission('test', 'true', 'false');
+
+        $this->assertSame('success', $return['status']);
+
+        $v2_dir = FileUtils::joinPaths($this->config['course_path'], 'submissions', 'test', 'testUser', '2');
+        $this->assertFileExists(FileUtils::joinPaths($v2_dir, 'upload.pdf'));
+        $this->assertStringEqualsFile(FileUtils::joinPaths($v2_dir, 'accommodations.txt'), 'typed answers');
+
+        $job_file = FileUtils::joinPaths(
+            $this->config['tmp_path'],
+            'daemon_job_queue',
+            'generate_images__test__test__test__testUser__2.json'
+        );
+        $this->assertFileExists($job_file);
+        $job_data = FileUtils::readJsonFile($job_file);
+        $this->assertSame('GeneratePdfImages', $job_data['job']);
+        $this->assertSame(FileUtils::joinPaths($v2_dir, 'upload.pdf'), $job_data['pdf_file_path']);
+        $this->assertSame(
+            FileUtils::joinPaths($this->config['course_path'], 'submissions_processed', 'test', 'testUser', '2'),
+            $job_data['output_dir']
+        );
+        $this->assertSame(
+            [['page_number' => 1, 'coordinates' => [0.1, 0.2, 0.3, 0.4]]],
+            $job_data['redactions']
+        );
+    }
+
+    /**
+     * Uploading upload.pdf alongside an additional file on a bulk-upload gradeable
+     * should enqueue a GeneratePdfImages daemon job.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testBulkUploadDirectUploadWithAdditionalFileEnqueuesGeneratePdfImages(): void {
+        $this->getFunctionMock('app\controllers\student', 'is_uploaded_file')
+            ->expects($this->any())
+            ->willReturn(true);
+
+        $gradeable = $this->createMockGradeable(student_view: true, student_view_after_grades: true);
+
+        $database_queries = $this->createMock(DatabaseQueries::class);
+        $database_queries->method('getGradeableConfig')->with('test')->willReturn($gradeable);
+        $database_queries->method('getGradedGradeable')->willReturn($this->createMockGradedGradeable($gradeable, 0));
+        $this->core->setQueries($database_queries);
+
+        $this->addUploadFile('upload.pdf', '%PDF-1.4 dummy');
+        $this->addUploadFile('accommodations.txt', 'typed answers');
+
+        $controller = new SubmissionController($this->core);
+        $return = $controller->ajaxUploadSubmission('test');
+
+        $this->assertSame('success', $return['status']);
+
+        $v1_dir = FileUtils::joinPaths($this->config['course_path'], 'submissions', 'test', 'testUser', '1');
+        $this->assertFileExists(FileUtils::joinPaths($v1_dir, 'upload.pdf'));
+        $this->assertFileExists(FileUtils::joinPaths($v1_dir, 'accommodations.txt'));
+
+        $job_file = FileUtils::joinPaths(
+            $this->config['tmp_path'],
+            'daemon_job_queue',
+            'generate_images__test__test__test__testUser__1.json'
+        );
+        $this->assertFileExists($job_file);
+        $job_data = FileUtils::readJsonFile($job_file);
+        $this->assertSame('GeneratePdfImages', $job_data['job']);
+        $this->assertSame(FileUtils::joinPaths($v1_dir, 'upload.pdf'), $job_data['pdf_file_path']);
+        $this->assertSame(
+            FileUtils::joinPaths($this->config['course_path'], 'submissions_processed', 'test', 'testUser', '1'),
+            $job_data['output_dir']
+        );
+    }
+
+    /**
+     * Uploading upload.pdf on a non-bulk-upload gradeable should not enqueue GeneratePdfImages.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testNonBulkUploadWithUploadPdfDoesNotEnqueueGeneratePdfImages(): void {
+        $this->getFunctionMock('app\controllers\student', 'is_uploaded_file')
+            ->expects($this->any())
+            ->willReturn(true);
+
+        $this->addUploadFile('upload.pdf', '%PDF-1.4 dummy');
+        $this->addUploadFile('notes.txt', 'extra notes');
+
+        $controller = new SubmissionController($this->core);
+        $return = $controller->ajaxUploadSubmission('test');
+
+        $this->assertSame('success', $return['status']);
+
+        $job_file = FileUtils::joinPaths(
+            $this->config['tmp_path'],
+            'daemon_job_queue',
+            'generate_images__test__test__test__testUser__1.json'
+        );
+        $this->assertFileDoesNotExist($job_file);
     }
 }
