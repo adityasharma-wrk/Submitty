@@ -82,7 +82,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .scrollable-table {
-    overflow-x: auto;
+    overflow: auto hidden;
 }
 
 #data-table {
@@ -149,7 +149,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .cell-text-entry {
-    overflow-y: scroll;
+    overflow-y: auto;
     resize: vertical;
     min-height: 30px;
     cursor: text;

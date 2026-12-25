@@ -173,3 +173,26 @@ describe('Test cases for auto-expand rows in simple grading', () => {
         cy.get('#expand-row-heights').uncheck();
     });
 });
+
+describe('Test cases for scrolling in simple grading', () => {
+    it('does not make the table wrapper or empty notes cells vertical scroll containers', () => {
+        cy.login('instructor');
+        cy.visit(['sample', 'gradeable', 'grading_lab', 'grading']);
+        cy.get('.scrollable-table')
+            .should('have.css', 'overflow-x', 'auto')
+            .and('have.css', 'overflow-y', 'hidden')
+            .and(($el) => {
+                expect($el[0].scrollHeight).to.equal($el[0].clientHeight);
+            });
+
+        cy.visit(['sample', 'gradeable', 'grading_test', 'grading']);
+        cy.get('.scrollable-table')
+            .should('have.css', 'overflow-x', 'auto')
+            .and('have.css', 'overflow-y', 'hidden')
+            .and(($el) => {
+                expect($el[0].scrollHeight).to.equal($el[0].clientHeight);
+            });
+        cy.get('.cell-text-entry').first()
+            .should('have.css', 'overflow-y', 'auto');
+    });
+});
